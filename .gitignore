@@ -1,6 +1,8 @@
 # 运行期数据（不得提交）
 _config.json
 events_history.json
+runtime_state.json
+runtime_state.json.tmp
 *.tmp
 *.log
 

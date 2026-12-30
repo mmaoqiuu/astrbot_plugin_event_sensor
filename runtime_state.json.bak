@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "saved_at": 1791116485.8881161,
+  "last_user_msg_time": 1791115770.3031037,
+  "last_bot_msg_time": 1791115781.949708,
+  "last_trigger_time": 0.0,
+  "keyword_catch_active": false,
+  "keyword_trigger_time": 0.0,
+  "keyword_trigger_text": "",
+  "matched_keyword": "",
+  "dialogue_ended_by_farewell": false,
+  "farewell_reason": "",
+  "farewell_mark_time": 0.0,
+  "unreplied_consumed": false
+}

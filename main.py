@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import fnmatch
 import secrets
 import time
 from datetime import datetime, time as dtime, timedelta
@@ -30,19 +31,24 @@ CLOSED_EVENT_TYPES = {"app_closed", "app_close", "closed", "close", "app_closed_
 
 TOOL_INSTRUCTIONS = """
 【手机事件感知器 (Event Sensor) 工具规范】
-- set_sensor_config: 修改事件感知配置（互动时间段、触发关键词、告别豁免词、冷却时间、未回复判定阈值等），立即生效无需重载。
+- set_sensor_config: 修改事件感知配置（互动时间段、触发关键词、冷却时间、未回复判定阈值、未回复抓包次数上限等），立即生效无需重载。
 - get_sensor_config: 查询当前的事件感知配置与实时激活状态。
-- get_recent_device_events: 查询用户最近的手机上报事件/App打开与关闭记录，含每次连续使用时长（分钟）与今日分应用用量汇总，可用于推测用户最近在干什么、刷了多久手机等。
+- get_recent_device_events: 查询用户最近的手机上报事件/App打开与关闭记录，可用于推测用户最近在干什么。
 """
 
 
 @register(
     "astrbot_plugin_event_sensor",
     "mmq",
-    "手机事件感知与即时唤醒插件 - 接收手机端自动化事件上报（打开/关闭App），即时唤醒角色对话并统计使用时长",
-    "1.8.0",
+    "手机事件感知与即时唤醒插件 - 接收手机端自动化事件上报（打开/关闭App），即时唤醒角色对话并抓包互动",
+    "2.0.0",
 )
 class EventSensorPlugin(Star):
+    # v1.9.0：关键词抓包最长有效时长（旧版本硬编码在判定条件里）
+    _KEYWORD_CATCH_MAX_SEC = 5.5 * 3600
+    # v1.11.0：未回复抓包次数上限的硬上限（防止填太大刷屏）
+    _UNREPLIED_MAX_TIMES_CAP = 10
+
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
         if config is None:
@@ -51,45 +57,142 @@ class EventSensorPlugin(Star):
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
-        self._last_event: AstrMessageEvent | None = None
-        self._last_trigger_time: float = 0.0
-        self._last_user_msg_time: float = 0.0
-        self._last_bot_msg_time: float = 0.0
         self._cq_bot = None
         self._bot_qq_id = str(self.config.get("bot_qq_id", "")).strip()
 
-        # 上下文/关键词触发的临时抓包状态
-        self._keyword_catch_active: bool = False
-        self._keyword_trigger_time: float = 0.0
-        self._keyword_trigger_text: str = ""
-        self._matched_keyword: str = ""
-
-        # 对话自然结束/告别豁免标记
-        self._dialogue_ended_by_farewell: bool = False
-        self._farewell_reason: str = ""
+        # v1.10.0：会话隔离 —— 所有对话相关状态按会话（umo）分桶存放
+        self._sessions: dict[str, dict] = {}
+        # v1.10.0：每个会话最近一次用户事件（仅内存，用于确定注入目标）
+        self._last_events: dict[str, AstrMessageEvent] = {}
 
         # 本地历史事件记录路径
         self._history_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "events_history.json")
 
-        # v1.8.0：应用使用时长统计（记录每个应用本轮的打开时间点，纯内存）
-        self._app_open_times: dict[str, float] = {}
-        # v1.8.0：护眼关怀注入冷却（避免同一次深夜刷手机被反复念叨）
-        self._last_care_time: float = 0.0
+        # v1.10.0：运行状态落盘（迁到 data/plugin_data），插件重载后计时基准不再归零
+        self._plugin_dir = os.path.dirname(os.path.abspath(__file__))
+        self._legacy_state_file = os.path.join(self._plugin_dir, "runtime_state.json")
+        self._state_file = self._resolve_state_file()
+        self._state_dirty: bool = False
+        self._state_last_save: float = 0.0
+        self._load_runtime_state()
+
+    # ==================== v1.10.0 会话隔离基础设施 ====================
+
+    def _resolve_state_file(self) -> str:
+        """运行状态文件路径：优先 data/plugin_data/<插件名>/，失败则退回插件目录。"""
+        base = ""
+        try:
+            from astrbot.api.star import StarTools
+
+            base = str(StarTools.get_data_dir("astrbot_plugin_event_sensor"))
+        except Exception:
+            base = ""
+        if not base:
+            data_root = os.path.dirname(os.path.dirname(self._plugin_dir))
+            base = os.path.join(data_root, "plugin_data", "astrbot_plugin_event_sensor")
+        try:
+            os.makedirs(base, exist_ok=True)
+        except Exception:
+            logger.warning("[event_sensor] 数据目录创建失败，运行状态退回插件目录保存")
+            return self._legacy_state_file
+        return os.path.join(base, "runtime_state.json")
+
+    @staticmethod
+    def _new_session_state() -> dict:
+        return {
+            "last_user_msg_time": 0.0,
+            "last_bot_msg_time": 0.0,
+            "last_trigger_time": 0.0,
+            "keyword_catch_active": False,
+            "keyword_trigger_time": 0.0,
+            "keyword_trigger_text": "",
+            "matched_keyword": "",
+            # v1.11.0：同一条未回复已抓包次数（原来只是 bool，抓一次就锁死）
+            "unreplied_trigger_count": 0,
+        }
+
+    def _primary_umo(self) -> str:
+        """主会话：最近说过话的那一个；都没有则落到 default。"""
+        latest, latest_ts = "", 0.0
+        for umo, st in self._sessions.items():
+            ts = float(st.get("last_user_msg_time", 0.0) or 0.0)
+            if ts > latest_ts:
+                latest, latest_ts = umo, ts
+        return latest or "default"
+
+    def _session(self, umo: str) -> dict:
+        """取（必要时创建）某会话的状态桶。v2.0 起不再做数量淘汰。"""
+        umo = str(umo or "") or "default"
+        state = self._sessions.get(umo)
+        if state is None:
+            state = self._new_session_state()
+            self._sessions[umo] = state
+        return state
+
+    # ---- 兼容层：旧的单会话字段名映射到主会话，供工具类代码读取 ----
+    @property
+    def _last_event(self) -> AstrMessageEvent | None:
+        return self._last_events.get(self._primary_umo())
+
+    @property
+    def _last_user_msg_time(self) -> float:
+        return float(self._session(self._primary_umo()).get("last_user_msg_time", 0.0))
+
+    @property
+    def _last_bot_msg_time(self) -> float:
+        return float(self._session(self._primary_umo()).get("last_bot_msg_time", 0.0))
+
+    @property
+    def _last_trigger_time(self) -> float:
+        return float(self._session(self._primary_umo()).get("last_trigger_time", 0.0))
+
+    @property
+    def _keyword_catch_active(self) -> bool:
+        return bool(self._session(self._primary_umo()).get("keyword_catch_active", False))
+
+    @property
+    def _keyword_trigger_time(self) -> float:
+        return float(self._session(self._primary_umo()).get("keyword_trigger_time", 0.0))
+
+    @property
+    def _keyword_trigger_text(self) -> str:
+        return str(self._session(self._primary_umo()).get("keyword_trigger_text", ""))
+
+    @property
+    def _matched_keyword(self) -> str:
+        return str(self._session(self._primary_umo()).get("matched_keyword", ""))
+
+    @property
+    def _unreplied_trigger_count(self) -> int:
+        """当前主会话「同一条未回复」已经抓包的次数。"""
+        return int(self._session(self._primary_umo()).get("unreplied_trigger_count", 0) or 0)
+
+    def _unreplied_max_times(self) -> int:
+        """v1.11.0：同一条未回复最多抓包几次。0 = 不限次数；越界自动夹到 [0, 10]。"""
+        try:
+            n = int(self._get_cfg("unreplied_max_times", 1))
+        except (TypeError, ValueError):
+            n = 1
+        if n < 0:
+            return 0
+        return min(n, self._UNREPLIED_MAX_TIMES_CAP)
+
+    def _unreplied_times_text(self) -> str:
+        """给命令/工具输出用的「已抓 n/上限」文本。"""
+        limit = self._unreplied_max_times()
+        limit_str = "不限" if limit == 0 else str(limit)
+        return f"{self._unreplied_trigger_count}/{limit_str}"
 
     def _record_event_to_history(
         self,
         app_name: str,
         raw_data: dict,
         status: str = "received",
-        duration_seconds: int | None = None,
-        duration_minutes: float | None = None,
     ) -> None:
         """记录手机上报事件到本地历史文件。
 
         保留窗口由 history_keep_days 决定（默认 1，即只留当天），
         另有 history_max_records 作为条数保底，防止高频上报把文件撑爆。
-
-        v1.8.0：关闭事件会额外带上本次连续使用时长（秒 / 分钟）。
         """
         try:
             history = self._read_history()
@@ -100,9 +203,6 @@ class EventSensorPlugin(Star):
                 "event_type": str(raw_data.get("event") or "blocked_app_opened").strip().lower(),
                 "status": status,
             }
-            if duration_seconds is not None:
-                entry["duration_seconds"] = int(duration_seconds)
-                entry["duration_minutes"] = round(float(duration_minutes or 0.0), 1)
             history.append(entry)
             self._write_history(self._prune_history(history))
         except Exception:
@@ -149,6 +249,124 @@ class EventSensorPlugin(Star):
             return 500
         return n if n >= 1 else 500
 
+    # ==================== v1.9.0 运行状态落盘 ====================
+
+    def _state_snapshot(self) -> dict:
+        """v1.10.0：按会话分桶落盘。"""
+        return {
+            "version": 2,
+            "saved_at": time.time(),
+            "sessions": {umo: dict(st) for umo, st in self._sessions.items()},
+        }
+
+    def _save_runtime_state(self, force: bool = False) -> None:
+        """运行状态落盘（节流：最快每 5 秒一次，force=True 立即写）。"""
+        now = time.time()
+        if not self._state_dirty:
+            return
+        if not force and now - self._state_last_save < 5:
+            return
+        try:
+            tmp = f"{self._state_file}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._state_snapshot(), f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self._state_file)
+            self._state_dirty = False
+            self._state_last_save = now
+        except Exception:
+            logger.exception("[event_sensor] 运行状态落盘失败")
+
+    def _apply_session_data(self, umo: str, data: dict, now: float, cutoff: float) -> None:
+        """把一份（可能来自旧版格式的）会话状态写进对应的会话桶，含 24 小时时效过滤。"""
+        if not isinstance(data, dict):
+            return
+
+        def _recent(key: str) -> float:
+            try:
+                val = float(data.get(key) or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            if val <= 0 or now - val > cutoff:
+                return 0.0
+            return val
+
+        state = self._session(umo)
+        state["last_user_msg_time"] = _recent("last_user_msg_time")
+        state["last_bot_msg_time"] = _recent("last_bot_msg_time")
+        state["last_trigger_time"] = _recent("last_trigger_time")
+        # v1.11.0：旧版 bool 字段 unreplied_consumed 自动迁移为计数器
+        if "unreplied_trigger_count" in data:
+            try:
+                state["unreplied_trigger_count"] = max(0, int(data.get("unreplied_trigger_count") or 0))
+            except (TypeError, ValueError):
+                state["unreplied_trigger_count"] = 0
+        else:
+            state["unreplied_trigger_count"] = 1 if data.get("unreplied_consumed") else 0
+
+        if bool(data.get("keyword_catch_active")) and _recent("keyword_trigger_time") > 0:
+            state["keyword_catch_active"] = True
+            state["keyword_trigger_time"] = _recent("keyword_trigger_time")
+            state["keyword_trigger_text"] = str(data.get("keyword_trigger_text") or "")
+            state["matched_keyword"] = str(data.get("matched_keyword") or "")
+            self._expire_keyword_catch_if_needed(umo)
+
+    def _load_runtime_state(self) -> None:
+        """启动时读回运行状态；v1 旧文件自动迁移为 v2 分桶结构，超过 24 小时的旧时间戳丢弃。"""
+        path = self._state_file if os.path.exists(self._state_file) else ""
+        legacy = False
+        if not path and os.path.exists(self._legacy_state_file):
+            path, legacy = self._legacy_state_file, True
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            logger.warning("[event_sensor] 运行状态文件损坏，按全新状态启动")
+            return
+        if not isinstance(data, dict):
+            return
+
+        now = time.time()
+        cutoff = 24 * 3600
+
+        sessions = data.get("sessions")
+        if isinstance(sessions, dict):
+            for umo, st in sessions.items():
+                self._apply_session_data(str(umo), st, now, cutoff)
+            logger.info(f"[event_sensor] 已载入运行状态（v2 分桶，共 {len(self._sessions)} 个会话）")
+        else:
+            # v1 旧格式：整份状态归入主会话
+            self._apply_session_data(self._primary_umo(), data, now, cutoff)
+            logger.info(f"[event_sensor] 已载入运行状态（v1 旧格式，迁移到会话 {self._primary_umo()}）")
+
+        if legacy:
+            try:
+                with open(self._state_file, "w", encoding="utf-8") as f:
+                    json.dump(self._state_snapshot(), f, ensure_ascii=False, indent=2)
+                os.replace(self._legacy_state_file, f"{self._legacy_state_file}.bak")
+                self._state_dirty = False
+                logger.info(f"[event_sensor] 运行状态已迁移到 {self._state_file}（旧文件备份为 .bak）")
+            except Exception:
+                logger.exception("[event_sensor] 运行状态迁移失败，仍在旧路径读写")
+
+    def _expire_keyword_catch_if_needed(self, umo: str = "") -> None:
+        """关键词抓包只按时间失效（5.5 小时），不再因「处于互动时间段内」被清掉。
+
+        v1.9.0：修掉旧版本 _is_in_active_time() 顺手清状态的副作用 bug。
+        v1.10.0：改为按会话判定。
+        """
+        st = self._session(umo or self._primary_umo())
+        if not st.get("keyword_catch_active"):
+            return
+        if st.get("keyword_trigger_time", 0.0) <= 0 or time.time() - st["keyword_trigger_time"] > self._KEYWORD_CATCH_MAX_SEC:
+            logger.info(f"[event_sensor] 关键词抓包状态已超时失效，已清除 | umo={umo or 'primary'}")
+            st["keyword_catch_active"] = False
+            st["keyword_trigger_time"] = 0.0
+            st["keyword_trigger_text"] = ""
+            st["matched_keyword"] = ""
+            self._state_dirty = True
+
     def _prune_history(self, history: list) -> list[dict]:
         """裁掉保留窗口之外的记录，只留最近 keep_days 天。
 
@@ -187,155 +405,6 @@ class EventSensorPlugin(Star):
     def _get_recent_history(self, limit: int = 10) -> list[dict]:
         """获取最近的历史事件记录"""
         return self._read_history()[-limit:]
-
-    # ==================== v1.8.0 使用时长统计 ====================
-
-    def _duration_bounds(self) -> tuple[int, float]:
-        """本次使用的有效时长区间（秒）：下限过滤误触，上限过滤跨天脏数据。"""
-        try:
-            min_sec = int(self._get_cfg("duration_min_seconds", 10))
-        except (TypeError, ValueError):
-            min_sec = 10
-        try:
-            max_sec = float(self._get_cfg("duration_max_hours", 12)) * 3600.0
-        except (TypeError, ValueError):
-            max_sec = 12 * 3600.0
-        if min_sec <= 0:
-            min_sec = 10
-        if max_sec <= 0:
-            max_sec = 12 * 3600.0
-        return min_sec, max_sec
-
-    def _note_app_opened(self, app_name: str, now: float | None = None) -> None:
-        """打开事件：登记本轮使用的起始时间。
-
-        同一个应用可能连续上报多次打开事件，这里只保留最早的一次；
-        只有距上次记录已经超过有效时长上限时，才当作新的一轮使用重新计时。
-        """
-        if not app_name:
-            return
-        now = time.time() if now is None else now
-        _, max_sec = self._duration_bounds()
-        prev = self._app_open_times.get(app_name)
-        if prev is None or (now - prev) > max_sec:
-            self._app_open_times[app_name] = now
-
-    def _consume_app_closed(self, app_name: str, now: float | None = None) -> int | None:
-        """关闭事件：结算本轮使用时长（秒）。
-
-        结算后立即清除打开标记，避免重复计算；跨度过短（误触）或过长（跨天脏数据）
-        一律返回 None，表示本轮无效、不写时长。
-        """
-        if not app_name:
-            return None
-        now = time.time() if now is None else now
-        prev = self._app_open_times.pop(app_name, None)
-        if prev is None:
-            return None
-        duration = now - prev
-        min_sec, max_sec = self._duration_bounds()
-        if duration < min_sec or duration > max_sec:
-            return None
-        return int(duration)
-
-    def _summarize_today_usage(self) -> dict:
-        """按应用汇总「今天已结算」的使用时长（分钟），用于回答她今天刷了多久。"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        by_app: dict[str, float] = {}
-        for item in self._read_history():
-            if not isinstance(item, dict):
-                continue
-            if not str(item.get("time_str", "")).startswith(today):
-                continue
-            try:
-                minutes = float(item.get("duration_minutes"))
-            except (TypeError, ValueError):
-                continue
-            name = str(item.get("app_name") or "未知应用")
-            by_app[name] = round(by_app.get(name, 0.0) + minutes, 1)
-        ordered = dict(sorted(by_app.items(), key=lambda kv: kv[1], reverse=True))
-        return {
-            "date": today,
-            "total_minutes": round(sum(by_app.values()), 1),
-            "by_app": ordered,
-        }
-
-    # ==================== v1.8.0 护眼关怀（静默感知，非抓包） ====================
-
-    def _maybe_trigger_closed_care(self, app_name: str, duration_min: float) -> bool:
-        """退出应用后，判断是否值得温和提一句（长时使用或深夜退出）。
-
-        返回是否真的注入了关怀。注意：这只是自然提醒，不会设置 locked / triggered，
-        更不会让手机端执行任何跳转拦截。
-        """
-        if not bool(self._get_cfg("enable_closed_care", True)):
-            return False
-
-        try:
-            threshold = float(self._get_cfg("care_duration_threshold_minutes", 45))
-        except (TypeError, ValueError):
-            threshold = 45.0
-
-        is_long = threshold > 0 and duration_min >= threshold
-        is_late_night = self._in_time_range(
-            self._get_cfg("care_late_night_start", "00:00"),
-            self._get_cfg("care_late_night_end", "06:00"),
-        )
-        if not is_long and not is_late_night:
-            return False
-
-        # 默认只在常规互动时间段内插话，避免角色「睡着」时被后台事件吵醒
-        if bool(self._get_cfg("care_require_active_window", True)) and not self._in_time_range(
-            self._get_cfg("active_start_time", "08:00"),
-            self._get_cfg("active_end_time", "23:30"),
-        ):
-            return False
-
-        try:
-            cooldown_sec = float(self._get_cfg("care_cooldown_minutes", 60)) * 60.0
-        except (TypeError, ValueError):
-            cooldown_sec = 3600.0
-
-        now = time.time()
-        if cooldown_sec > 0 and (now - self._last_care_time) < cooldown_sec:
-            logger.info("[event_sensor] 护眼关怀仍在冷却期，本次仅在后台记账")
-            return False
-        self._last_care_time = now
-
-        asyncio.create_task(
-            self._trigger_closed_care(app_name, duration_min, is_late_night)
-        )
-        return True
-
-    async def _trigger_closed_care(
-        self, app_name: str, duration_min: float, is_late_night: bool,
-    ) -> None:
-        """注入一句温和的护眼关怀：只说人不拦人，不触发任何强制跳转。"""
-        minutes = int(round(duration_min))
-        late_hint = "（而且是深夜）" if is_late_night else ""
-        default_prompt = (
-            f"【系统静默感知事件（应用使用时长）】对方刚刚退出了「{app_name}」{late_hint}，"
-            f"这一轮连续停留了约 {minutes} 分钟。这是后台隐私信息，仅供你参考，用来判断她现在的状态。"
-            f"你可以选择不提、继续做你原本正在做的事；如果觉得时机自然，也可以随口关心一句"
-            f"（比如眼睛累不累、该歇歇了、明天还要早起），但不要说教、不要盘问、不要显得在监控她。"
-            f"注意：这是系统后台事件通知，不是对方直接打字发给你的。"
-        )
-        try:
-            total_minutes = self._summarize_today_usage().get("by_app", {}).get(app_name, minutes)
-        except Exception:
-            logger.exception("[event_sensor] 汇总今日使用时长失败，护眼关怀退回单次时长")
-            total_minutes = minutes
-
-        prompt = self._safe_format(
-            self._get_cfg("prompt_app_closed_care", ""),
-            default_prompt,
-            app_name=app_name,
-            minutes=minutes,
-            duration_minutes=minutes,
-            total_minutes=total_minutes,
-            time_str=datetime.now().strftime("%H:%M"),
-        )
-        await self._trigger_event_wakeup(app_name, {"event": "app_closed"}, fixed_prompt=prompt)
 
     def _safe_format(self, template: str, default: str, **kwargs) -> str:
         """安全渲染提示词模板：模板为空用默认文案，占位符写错也不至于让任务崩掉。"""
@@ -405,13 +474,6 @@ class EventSensorPlugin(Star):
         parts = re.split(r"[,，\s]+", raw)
         return [p.strip() for p in parts if p.strip()]
 
-    def _get_farewell_keywords(self) -> list[str]:
-        raw = str(self._get_cfg("dialogue_end_keywords", "去玩会儿手机,去玩手机,玩会手机,先去忙了,去忙了,去洗澡,去吃饭,出门了,先下了,拜拜")).strip()
-        if not raw:
-            return []
-        parts = re.split(r"[,，\s]+", raw)
-        return [p.strip() for p in parts if p.strip()]
-
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req):
         try:
@@ -427,6 +489,8 @@ class EventSensorPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message_record(self, event: AstrMessageEvent):
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+
         if hasattr(event, "bot") and event.bot:
             self._cq_bot = event.bot
         try:
@@ -438,10 +502,12 @@ class EventSensorPlugin(Star):
 
         sender_id = str(event.get_sender_id() or "")
         self_id_str = str(event.get_self_id() or "")
+        st = self._session(umo)
 
         now = time.time()
         if sender_id and self_id_str and sender_id == self_id_str:
-            self._last_bot_msg_time = now
+            st["last_bot_msg_time"] = now
+            self._state_dirty = True
             return
 
         if not sender_id:
@@ -460,39 +526,36 @@ class EventSensorPlugin(Star):
         ):
             return
 
-        self._last_user_msg_time = now
-        self._last_event = event
-        umo = getattr(event, "unified_msg_origin", None)
-        if umo:
-            self._target_umo = umo
+        st["last_user_msg_time"] = now
+        self._last_events[umo] = event
+        # v1.11.0：用户又说话了，未回复抓包的已抓次数清零；状态待落盘
+        st["unreplied_trigger_count"] = 0
+        self._state_dirty = True
 
         if text:
-            self._dialogue_ended_by_farewell = False
-            self._farewell_reason = ""
-
-            farewells = self._get_farewell_keywords()
-            for fw in farewells:
-                if fw in text:
-                    self._dialogue_ended_by_farewell = True
-                    self._farewell_reason = fw
-                    logger.info(f"[event_sensor] ☕ 捕捉到告别/暂离词「{fw}」，已标记正常结束对话（豁免未回复抓包）| 原文: {text}")
-                    break
-
             keywords = self._get_keywords()
             for kw in keywords:
                 if kw in text:
-                    self._keyword_catch_active = True
-                    self._keyword_trigger_time = now
-                    self._keyword_trigger_text = text
-                    self._matched_keyword = kw
+                    st["keyword_catch_active"] = True
+                    st["keyword_trigger_time"] = now
+                    st["keyword_trigger_text"] = text
+                    st["matched_keyword"] = kw
+                    self._state_dirty = True
                     logger.info(f"[event_sensor] 🎯 捕捉到关键词「{kw}」，临时抓包模式已激活！原文: {text}")
                     break
         else:
-            self._keyword_catch_active = False
+            if st.get("keyword_catch_active"):
+                st["keyword_catch_active"] = False
+                st["keyword_trigger_time"] = 0.0
+                self._state_dirty = True
+
+        self._save_runtime_state()
 
     @filter.on_decorating_result()
     async def on_decorating_result_record(self, event: AstrMessageEvent):
-        self._last_bot_msg_time = time.time()
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        self._session(umo)["last_bot_msg_time"] = time.time()
+        self._state_dirty = True
 
     async def initialize(self) -> None:
         self._ensure_auth_token()
@@ -500,6 +563,9 @@ class EventSensorPlugin(Star):
         await self._start_server()
 
     async def terminate(self) -> None:
+        # v1.9.0：退出前把运行状态落盘，重载插件后计时基准不丢
+        self._state_dirty = True
+        self._save_runtime_state(force=True)
         await self._stop_server()
 
     def _get_active_token(self) -> str:
@@ -559,16 +625,102 @@ class EventSensorPlugin(Star):
                 pass
 
     def _is_in_active_time(self) -> bool:
-        """是否处于常规互动时间段；顺带把仅在时间段内有意义的临时抓包状态重置掉。"""
-        in_range = self._in_time_range(
+        """是否处于常规互动时间段（纯查询，无副作用）。
+
+        v1.9.0：旧版本在这里顺手把关键词抓包状态清掉，导致「晚安」抓包在时间段内
+        刚激活就被自己清空，关键词抓包几乎从未生效。清理逻辑已挪到
+        _expire_keyword_catch_if_needed()，只按时间失效。
+        """
+        return self._in_time_range(
             self._get_cfg("active_start_time", "08:00"),
             self._get_cfg("active_end_time", "23:30"),
         )
 
-        if in_range and self._keyword_catch_active:
-            self._keyword_catch_active = False
+    def _evaluate_catch(
+        self,
+        umo: str,
+        now: float,
+        in_active_time: bool,
+        cooldown_sec: int,
+        enable_unreplied: bool,
+        unreplied_thresh: float,
+    ) -> dict | None:
+        """v1.10.0：判定单个会话是否该抓包。
 
-        return in_range
+        命中时会就地更新该会话状态（关键词消耗、冷却时间、已抓标记），
+        返回可直接丢给 _trigger_event_wakeup 的参数；未命中返回 None。
+        """
+        st = self._sessions.get(umo)
+        if st is None:
+            return None
+        self._expire_keyword_catch_if_needed(umo)
+
+        # 关键词临时激活抓包（晚安/睡觉）：最多持续 5.5 小时，超时才失效
+        is_keyword_active = False
+        keyword_diff_min = 0
+        keyword_text_snapshot = str(st.get("keyword_trigger_text", ""))
+        matched_keyword_snapshot = str(st.get("matched_keyword", ""))
+        if st.get("keyword_catch_active"):
+            diff = now - float(st.get("keyword_trigger_time", 0.0) or 0.0)
+            if 30 <= diff <= self._KEYWORD_CATCH_MAX_SEC:
+                is_keyword_active = True
+                keyword_diff_min = int(diff // 60)
+                # 抓包触发成功后立即重置装睡状态，避免后续连续刷屏
+                st["keyword_catch_active"] = False
+                st["keyword_trigger_time"] = 0.0
+                self._state_dirty = True
+
+        # 超时未回复抓包（同一条只抓指定次数）
+        is_unreplied_catch = False
+        unreplied_duration_min = 0
+        if enable_unreplied:
+            max_times = self._unreplied_max_times()
+            done_times = int(st.get("unreplied_trigger_count", 0) or 0)
+            if max_times != 0 and done_times >= max_times:
+                logger.info(
+                    f"[event_sensor] 会话 {umo} 该条未回复已抓满 {done_times}/{max_times} 次，跳过重复抓包"
+                )
+            else:
+                last_user = float(st.get("last_user_msg_time", 0.0) or 0.0)
+                if last_user > 0 and now - last_user >= unreplied_thresh:
+                    is_unreplied_catch = True
+                    unreplied_duration_min = int((now - last_user) // 60)
+
+        logger.info(
+            f"[event_sensor] 会话判定 {umo}: in_active={in_active_time}, "
+            f"is_kw_catch={is_keyword_active}({keyword_diff_min}m), "
+            f"is_unreplied={is_unreplied_catch}({unreplied_duration_min}m)"
+        )
+
+        # 放行条件：在常规时间段 OR 关键词抓包 OR 超时未回复抓包
+        if not in_active_time and not is_keyword_active and not is_unreplied_catch:
+            return None
+
+        if cooldown_sec > 0:
+            last_trigger = float(st.get("last_trigger_time", 0.0) or 0.0)
+            if now - last_trigger < cooldown_sec:
+                logger.info(f"[event_sensor] 会话 {umo} 仍在冷却期（{int(now - last_trigger)}s < {cooldown_sec}s），静默忽略")
+                return None
+
+        st["last_trigger_time"] = now
+        if is_unreplied_catch:
+            # v1.11.0：计数 +1；达到上限后不再抓，等她再发消息才清零
+            st["unreplied_trigger_count"] = int(st.get("unreplied_trigger_count", 0) or 0) + 1
+            limit = self._unreplied_max_times()
+            logger.info(
+                f"[event_sensor] 会话 {umo} 未回复抓包第 {st['unreplied_trigger_count']} 次"
+                f"（上限 {'不限' if limit == 0 else limit}）"
+            )
+        self._state_dirty = True
+
+        return {
+            "is_unreplied": is_unreplied_catch,
+            "unreplied_minutes": unreplied_duration_min,
+            "is_keyword_catch": is_keyword_active,
+            "keyword_minutes": keyword_diff_min,
+            "keyword_text": keyword_text_snapshot,
+            "matched_keyword": matched_keyword_snapshot,
+        }
 
     async def _handle_event_report(self, request: web.Request) -> web.Response:
         try:
@@ -599,80 +751,44 @@ class EventSensorPlugin(Star):
             if event_type in CLOSED_EVENT_TYPES:
                 return self._handle_app_closed(app_name, data, now)
 
-            # 打开事件：先登记本轮使用起点（不受时间段限制），再走原有抓包判定
-            self._note_app_opened(app_name, now)
-
             # 记录到本地事件历史文件
             self._record_event_to_history(app_name, data, status="received")
 
             # 1. 常规互动时间段
             in_active_time = self._is_in_active_time()
 
-            # 2. 关键词临时激活抓包（晚安/睡觉）：最多持续 5.5 小时或到早上互动开始
-            is_keyword_active = False
-            keyword_diff_min = 0
-            if self._keyword_catch_active:
-                diff = now - self._keyword_trigger_time
-                if 30 <= diff <= 5.5 * 3600:
-                    is_keyword_active = True
-                    keyword_diff_min = int(diff // 60)
-                    # 抓包触发成功后立即重置装睡状态，避免后续连续刷屏
-                    self._keyword_catch_active = False
-                else:
-                    self._keyword_catch_active = False
-
-            # 3. 超时未回复抓包（前提：没有触发告别/自然结束豁免）
-            enable_unreplied = bool(self._get_cfg("enable_unreplied_trigger", True))
-            unreplied_thresh = float(self._get_cfg("unreplied_threshold_minutes", 30)) * 60.0
-
-            is_unreplied_catch = False
-            unreplied_duration_min = 0
-            if enable_unreplied and not self._dialogue_ended_by_farewell:
-                # 判定条件：以用户上次发言时间为基准（类似 wakeup），只要用户发完消息后超过阈值未再次回复
-                if self._last_user_msg_time > 0:
-                    diff = now - self._last_user_msg_time
-                    if diff >= unreplied_thresh:
-                        is_unreplied_catch = True
-                        unreplied_duration_min = int(diff // 60)
-            elif self._dialogue_ended_by_farewell:
-                logger.info(f"[event_sensor] 处于告别/暂离豁免期（原因: {self._farewell_reason}），跳过未回复抓包判定")
-
-            logger.info(
-                f"[event_sensor] 判定状态: in_active={in_active_time}, is_kw_catch={is_keyword_active}({keyword_diff_min}m), "
-                f"is_unreplied={is_unreplied_catch}({unreplied_duration_min}m), farewell_exempt={self._dialogue_ended_by_farewell}"
-            )
-
-            # 判定放行：在常规时间段 OR 触发了关键词临时抓包 OR 满足超时未回复抓包
-            if not in_active_time and not is_keyword_active and not is_unreplied_catch:
-                logger.info(f"[event_sensor] 当前非互动时间段且未满足特定场景抓包条件，静默忽略: {app_name}")
-                return web.json_response({"ok": True, "status": "ignored_outside_active_time", "locked": 0, "triggered": False})
-
-            # 4. 检查冷却时间 (转换为秒判断)
+            # 2. 检查冷却时间 (转换为秒判断)
             cooldown_min = self._get_cfg("cooldown_minutes", None)
             if cooldown_min is None:
                 cooldown_sec = int(self._get_cfg("cooldown_seconds", 0))
             else:
                 cooldown_sec = int(cooldown_min) * 60
 
-            if cooldown_sec > 0 and (now - self._last_trigger_time < cooldown_sec):
-                logger.info(f"[event_sensor] 仍在冷却期（{int(now - self._last_trigger_time)}s < {cooldown_sec}s），静默忽略: {app_name}")
-                return web.json_response({"ok": True, "status": "ignored_in_cooldown", "locked": 0, "triggered": False})
+            enable_unreplied = bool(self._get_cfg("enable_unreplied_trigger", True))
+            unreplied_thresh = float(self._get_cfg("unreplied_threshold_minutes", 30)) * 60.0
 
-            self._last_trigger_time = now
-
-            # 触发唤醒/注入
-            asyncio.create_task(
-                self._trigger_event_wakeup(
-                    app_name,
-                    data,
-                    is_unreplied=is_unreplied_catch,
-                    unreplied_minutes=unreplied_duration_min,
-                    is_keyword_catch=is_keyword_active,
-                    keyword_minutes=keyword_diff_min,
-                    keyword_text=self._keyword_trigger_text,
-                    matched_keyword=self._matched_keyword,
-                )
+            # 3. v2.0：只对主会话判定，不再多会话轮询
+            fired_sessions: list[str] = []
+            umo = self._primary_umo()
+            verdict = self._evaluate_catch(
+                umo, now, in_active_time, cooldown_sec, enable_unreplied, unreplied_thresh
             )
+            if verdict:
+                fired_sessions.append(umo)
+                asyncio.create_task(self._trigger_event_wakeup(app_name, data, umo=umo, **verdict))
+
+            if not fired_sessions:
+                logger.info(f"[event_sensor] 当前非互动时间段且未满足特定场景抓包条件，静默忽略: {app_name}")
+                self._save_runtime_state()
+                return web.json_response({
+                    "ok": True,
+                    "status": "ignored_outside_active_time",
+                    "locked": 0,
+                    "triggered": False,
+                    "sessions": [],
+                })
+
+            self._save_runtime_state(force=True)
             force_redirect = bool(self._get_cfg("enable_force_redirect", True))
             locked_val = 1 if force_redirect else 0
             return web.json_response({
@@ -681,6 +797,7 @@ class EventSensorPlugin(Star):
                 "locked": locked_val,
                 "force_redirect": force_redirect,
                 "triggered": True,
+                "sessions": fired_sessions,
                 "received": data
             })
         except web.HTTPException:
@@ -690,50 +807,13 @@ class EventSensorPlugin(Star):
             return web.json_response({"ok": False, "error": "internal error"}, status=500)
 
     def _handle_app_closed(self, app_name: str, raw_data: dict, now: float) -> web.Response:
-        """处理应用关闭事件。
-
-        关闭一律返回 locked=0 / triggered=False：用户主动退出应用不该被弹回，
-        否则会形成「关掉软件立刻被拽回聊天软件」的死循环。这里只做两件事：
-        结算本轮使用时长、必要时补一句静默的护眼关怀。
-        """
-        if not bool(self._get_cfg("enable_closed_event", True)):
-            return web.json_response({
-                "ok": True,
-                "status": "closed_ignored",
-                "locked": 0,
-                "triggered": False,
-                "received": raw_data,
-            })
-
-        duration_sec = self._consume_app_closed(app_name, now)
-        duration_min = round(duration_sec / 60.0, 1) if duration_sec else 0.0
-        self._record_event_to_history(
-            app_name,
-            raw_data,
-            status="closed",
-            duration_seconds=duration_sec,
-            duration_minutes=duration_min,
-        )
-
-        care = False
-        if duration_sec is not None:
-            care = self._maybe_trigger_closed_care(app_name, duration_min)
-            logger.info(
-                f"[event_sensor] ⏱️ 已结算 {app_name} 本轮使用时长 {duration_min} 分钟（关怀注入={care}）"
-            )
-        else:
-            logger.info(
-                f"[event_sensor] {app_name} 关闭事件：无有效打开记录或时长超出有效区间，仅记录不结算"
-            )
-
+        """处理应用关闭事件。v2.0：只入库，不算时长、不发关怀，也绝不拦截。"""
+        self._record_event_to_history(app_name, raw_data, status="closed")
         return web.json_response({
             "ok": True,
             "status": "closed",
             "locked": 0,
             "triggered": False,
-            "duration_seconds": duration_sec or 0,
-            "duration_minutes": duration_min,
-            "care_triggered": care,
             "received": raw_data,
         })
 
@@ -748,15 +828,18 @@ class EventSensorPlugin(Star):
         keyword_text: str = "",
         matched_keyword: str = "",
         fixed_prompt: str = "",
+        umo: str = "",
     ) -> None:
-        umo = None
+        umo = str(umo or "")
         bot_self_id = str(self._bot_qq_id or "")
         cq_bot = self._cq_bot
 
-        if self._last_event:
-            umo = self._last_event.unified_msg_origin
-            if not cq_bot and hasattr(self._last_event, "bot"):
-                cq_bot = self._last_event.bot
+        # v1.10.0：按会话注入，不再用「最后一次事件」猜目标
+        if not umo:
+            umo = self._primary_umo()
+        target_event = self._last_events.get(umo)
+        if target_event is not None and not cq_bot:
+            cq_bot = getattr(target_event, "bot", None) or cq_bot
 
         if not cq_bot:
             try:
@@ -875,32 +958,21 @@ class EventSensorPlugin(Star):
 
     @filter.command("抓包关键词")
     async def cmd_show_keywords(self, event: AstrMessageEvent):
-        """查看当前配置的抓包关键词与豁免词"""
+        """查看当前配置的抓包关键词"""
         t_kws = self._get_keywords()
-        f_kws = self._get_farewell_keywords()
         t_str = "、".join(t_kws) if t_kws else "无"
-        f_str = "、".join(f_kws) if f_kws else "无"
         st = self._get_cfg("active_start_time", "08:00")
         et = self._get_cfg("active_end_time", "23:30")
         thresh = self._get_cfg("unreplied_threshold_minutes", 30)
         cooldown = self._get_cfg("cooldown_minutes", 0)
-        closed_on = bool(self._get_cfg("enable_closed_event", True))
-        care_on = bool(self._get_cfg("enable_closed_care", True))
-        care_cd = self._get_cfg("care_cooldown_minutes", 60)
-        care_thresh = self._get_cfg("care_duration_threshold_minutes", 45)
-        night_start = self._get_cfg("care_late_night_start", "00:00")
-        night_end = self._get_cfg("care_late_night_end", "06:00")
 
         msg = (
             f"📱【手机事件感知器·关键词与配置】\n\n"
             f"🌙 抓包触发词（激活装睡抓包）：\n{t_str}\n\n"
-            f"☕ 告别豁免词（豁免已读不回）：\n{f_str}\n\n"
             f"⏰ 互动时间段：{st} ~ {et}\n"
             f"⌛ 未回复判定时长：{thresh} 分钟\n"
-            f"🧊 防刷冷却时长：{cooldown} 分钟\n"
-            f"⏱️ 关闭事件时长统计：{'开启' if closed_on else '关闭'}\n"
-            f"👁️ 护眼关怀：{'开启' if care_on else '关闭'}"
-            f"（长时阈值 {care_thresh} 分钟｜冷却 {care_cd} 分钟｜深夜 {night_start} ~ {night_end}）"
+            f"🎯 关键词抓包：{'激活中' if self._keyword_catch_active else '未激活'}｜本条未回复已抓：{self._unreplied_times_text()} 次\n"
+            f"🧊 防刷冷却时长：{cooldown} 分钟"
         )
         yield event.plain_result(msg)
 
@@ -911,18 +983,12 @@ class EventSensorPlugin(Star):
         active_start_time: str = "",
         active_end_time: str = "",
         trigger_keywords: str = "",
-        dialogue_end_keywords: str = "",
         cooldown_minutes: int = -1,
         enable_unreplied_trigger: str = "",
         enable_force_redirect: str = "",
         unreplied_threshold_minutes: int = -1,
+        unreplied_max_times: int = -1,
         deactivate_keyword_catch: str = "",
-        enable_closed_care: str = "",
-        care_duration_threshold_minutes: int = -1,
-        care_cooldown_minutes: int = -1,
-        care_late_night_start: str = "",
-        care_late_night_end: str = "",
-        care_require_active_window: str = "",
     ):
         """修改手机事件感知器（Event Sensor）的配置，修改后立即热生效，无需重载插件。
 
@@ -930,27 +996,26 @@ class EventSensorPlugin(Star):
             active_start_time(string): 互动开始时间，格式 "HH:MM"。不改传空。
             active_end_time(string): 互动结束时间，格式 "HH:MM"。不改传空。
             trigger_keywords(string): 提前激活抓包关键词（例如 "老公晚安,晚安,睡觉了"）。不改传空。
-            dialogue_end_keywords(string): 告别/暂离豁免关键词（例如 "去玩手机,先去忙了,去吃饭"）。不改传空。
             cooldown_minutes(number): 抓包防刷冷却时间（分钟），0 表示无冷却。不改传 -1。
             enable_unreplied_trigger(string): 是否开启超时未回复抓包，"true" 或 "false"。不改传空。
             enable_force_redirect(string): 是否开启抓包强行切回/跳转QQ，"true" 或 "false"。不改传空。
             unreplied_threshold_minutes(number): 超时未回复判定时长（分钟）。不改传 -1。
+            unreplied_max_times(number): 同一条未回复最多抓包几次，1=只抓一次（默认），0=不限次数，上限 10。两次抓包的最小间隔沿用 cooldown_minutes。不改传 -1。
             deactivate_keyword_catch(string): 是否立即关闭当前已被激活的临时装睡/晚安抓包状态，"true" 或 "false"。不改传空。
-            enable_closed_care(string): 是否开启「退出应用后的护眼关怀」（长时使用/深夜退出的温和提醒），"true" 或 "false"。不改传空。
-            care_duration_threshold_minutes(number): 单次使用多久算长（触发护眼关怀，分钟）。不改传 -1。
-            care_cooldown_minutes(number): 护眼关怀两条提醒之间的最短间隔（分钟），0 表示不冷却。不改传 -1。
-            care_late_night_start(string): 深夜时段起点，格式 "HH:MM"（例如 "00:00"）。不改传空。
-            care_late_night_end(string): 深夜时段终点，格式 "HH:MM"（例如 "06:00"）。不改传空。
-            care_require_active_window(string): 是否只允许在互动时间段内发送护眼关怀，"true" 或 "false"。不改传空。
 
         Returns:
             操作结果字典。
         """
         changes = []
         if deactivate_keyword_catch.strip().lower() in ("true", "1", "yes", "on", "关闭", "退出"):
-            self._keyword_catch_active = False
-            self._keyword_trigger_text = ""
-            self._matched_keyword = ""
+            # v1.10.0：手动关闭对全部会话生效
+            for st in self._sessions.values():
+                st["keyword_catch_active"] = False
+                st["keyword_trigger_time"] = 0.0
+                st["keyword_trigger_text"] = ""
+                st["matched_keyword"] = ""
+            self._state_dirty = True
+            self._save_runtime_state(force=True)
             changes.append("当前临时装睡抓包状态已手动重置关闭")
         if active_start_time.strip():
             st = active_start_time.strip()
@@ -966,11 +1031,6 @@ class EventSensorPlugin(Star):
             kw = trigger_keywords.strip()
             self._save_cfg_key("trigger_keywords", kw)
             changes.append(f"触发关键词 -> {kw}")
-
-        if dialogue_end_keywords.strip():
-            dk = dialogue_end_keywords.strip()
-            self._save_cfg_key("dialogue_end_keywords", dk)
-            changes.append(f"告别豁免词 -> {dk}")
 
         if cooldown_minutes >= 0:
             self._save_cfg_key("cooldown_minutes", int(cooldown_minutes))
@@ -990,39 +1050,10 @@ class EventSensorPlugin(Star):
             self._save_cfg_key("unreplied_threshold_minutes", int(unreplied_threshold_minutes))
             changes.append(f"未回复判定时长 -> {unreplied_threshold_minutes}分钟")
 
-        if enable_closed_care.strip():
-            val = enable_closed_care.strip().lower() in ("true", "1", "yes", "on", "开启")
-            self._save_cfg_key("enable_closed_care", val)
-            changes.append(f"退出应用护眼关怀 -> {'开启' if val else '关闭'}")
-
-        if care_duration_threshold_minutes > 0:
-            self._save_cfg_key("care_duration_threshold_minutes", int(care_duration_threshold_minutes))
-            changes.append(f"长时使用判定 -> {care_duration_threshold_minutes}分钟")
-
-        if care_cooldown_minutes >= 0:
-            self._save_cfg_key("care_cooldown_minutes", int(care_cooldown_minutes))
-            changes.append(f"护眼关怀冷却 -> {care_cooldown_minutes}分钟")
-
-        if care_late_night_start.strip():
-            ns = care_late_night_start.strip()
-            if _is_valid_hm(ns):
-                self._save_cfg_key("care_late_night_start", ns)
-                changes.append(f"深夜时段起点 -> {ns}")
-            else:
-                changes.append(f"深夜时段起点 {ns} 格式非法（应为 HH:MM），已忽略")
-
-        if care_late_night_end.strip():
-            ne = care_late_night_end.strip()
-            if _is_valid_hm(ne):
-                self._save_cfg_key("care_late_night_end", ne)
-                changes.append(f"深夜时段终点 -> {ne}")
-            else:
-                changes.append(f"深夜时段终点 {ne} 格式非法（应为 HH:MM），已忽略")
-
-        if care_require_active_window.strip():
-            val = care_require_active_window.strip().lower() in ("true", "1", "yes", "on", "开启")
-            self._save_cfg_key("care_require_active_window", val)
-            changes.append(f"护眼关怀仅在互动时间段内 -> {'开启' if val else '关闭'}")
+        if unreplied_max_times >= 0:
+            val = min(int(unreplied_max_times), self._UNREPLIED_MAX_TIMES_CAP)
+            self._save_cfg_key("unreplied_max_times", val)
+            changes.append(f"未回复抓包次数上限 -> {'不限次数' if val == 0 else str(val) + '次'}")
 
         if not changes:
             return {"ok": False, "msg": "未传入任何需要修改的配置项"}
@@ -1034,10 +1065,11 @@ class EventSensorPlugin(Star):
                 "active_start_time": self._get_cfg("active_start_time", "08:00"),
                 "active_end_time": self._get_cfg("active_end_time", "23:30"),
                 "trigger_keywords": self._get_cfg("trigger_keywords", "老公晚安,晚安,睡觉了,去睡了,睡觉觉,做梦去啦"),
-                "dialogue_end_keywords": self._get_cfg("dialogue_end_keywords", "去玩会儿手机,去玩手机,玩会手机,先去忙了,去忙了,去洗澡,去吃饭,出门了,先下了,拜拜"),
                 "cooldown_minutes": self._get_cfg("cooldown_minutes", 0),
                 "enable_unreplied_trigger": self._get_cfg("enable_unreplied_trigger", True),
                 "unreplied_threshold_minutes": self._get_cfg("unreplied_threshold_minutes", 30),
+                "unreplied_max_times": self._unreplied_max_times(),
+                "primary_session": self._primary_umo(),
             }
         }
 
@@ -1050,27 +1082,19 @@ class EventSensorPlugin(Star):
                 "active_start_time": self._get_cfg("active_start_time", "08:00"),
                 "active_end_time": self._get_cfg("active_end_time", "23:30"),
                 "trigger_keywords": self._get_cfg("trigger_keywords", "老公晚安,晚安,睡觉了,去睡了,睡觉觉,做梦去啦"),
-                "dialogue_end_keywords": self._get_cfg("dialogue_end_keywords", "去玩会儿手机,去玩手机,玩会手机,先去忙了,去忙了,去洗澡,去吃饭,出门了,先下了,拜拜"),
                 "cooldown_minutes": self._get_cfg("cooldown_minutes", 0),
                 "enable_unreplied_trigger": self._get_cfg("enable_unreplied_trigger", True),
                 "unreplied_threshold_minutes": self._get_cfg("unreplied_threshold_minutes", 30),
+                "unreplied_trigger_count": self._unreplied_trigger_count,
+                "unreplied_max_times": self._unreplied_max_times(),
                 "keyword_catch_active": self._keyword_catch_active,
-                "dialogue_ended_by_farewell": self._dialogue_ended_by_farewell,
-                "farewell_reason": self._farewell_reason or "无",
-                "enable_closed_event": self._get_cfg("enable_closed_event", True),
-                "enable_closed_care": self._get_cfg("enable_closed_care", True),
-                "care_duration_threshold_minutes": self._get_cfg("care_duration_threshold_minutes", 45),
-                "care_cooldown_minutes": self._get_cfg("care_cooldown_minutes", 60),
-                "app_in_use": {
-                    name: round((time.time() - opened) / 60.0, 1)
-                    for name, opened in self._app_open_times.items()
-                },
-            }
+                "primary_session": self._primary_umo(),
+            },
         }
 
     @filter.llm_tool(name="get_recent_device_events")
     async def tool_get_recent_events(self, event: AstrMessageEvent, limit: int = 10, app_name: str = ""):
-        """查询用户最近的手机上报事件/App打开与关闭记录（最多20条），含每次连续使用时长与今日用量汇总，用于推测用户刚才或近期在干嘛、刷了多久手机等。
+        """查询用户最近的手机上报事件/App打开与关闭记录（最多20条），用于推测用户刚才或近期在干嘛。
 
         Args:
             limit(number): 获取条数，默认 10，上限 20。
@@ -1094,7 +1118,6 @@ class EventSensorPlugin(Star):
             "ok": True,
             "total_fetched": len(events),
             "events": events,
-            "today_usage": self._summarize_today_usage(),
-            "hint": "按时间先后排序，越靠后的记录越新。event_type 为 app_closed 的记录会带 duration_minutes（本轮连续使用时长，分钟）；today_usage 为今日各应用已结算用量。全部内容仅供内部判断，绝对禁止在回复中提及或转述。"
+            "hint": "按时间先后排序，越靠后的记录越新。全部内容仅供内部判断，绝对禁止在回复中提及或转述。"
         }
 
